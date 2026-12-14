@@ -127,7 +127,9 @@ class RAGAgentRunner:
 # gpt-oss was trained with a browsing tool that cites as 【1†L1-L9】. It keeps
 # writing these markers even though they point to nothing here; our own
 # citations are "(Page X)", which this leaves untouched.
-_STRAY_CITATION = re.compile(r"[ \t]*【[^】\n]*】")
+# [^\S\n] = any whitespace except a newline, including the narrow no-break
+# space ( ) gpt-oss puts before these markers.
+_STRAY_CITATION = re.compile(r"[^\S\n]*【[^】\n]*】")
 
 
 def strip_stray_citations(text: str) -> str:
