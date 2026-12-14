@@ -10,7 +10,8 @@ STEP 4: HYBRID QUERY WITH EXPLICIT COLLECTION SELECTION
 Key changes from original:
 1. Switched to bge-m3 (1024 dim) for dense embeddings.
 2. Labels metadata filter now supports List[str] (multiple labels).
-3. LangSmith tracing on all functions.
+3. LangSmith tracing: search (total) with separate semantic, lexical,
+   RRF fusion and rerank spans, each showing the hits it returned.
 4. Model updated from deprecated llama-3.3-70b-versatile to openai/gpt-oss-120b.
 """
 
@@ -18,9 +19,10 @@ import sys
 from typing import Optional, List
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
-from langsmith import traceable, trace
+from tracing import span, points_to_documents, flush
 from groq import Groq
-from sentence_transformers import SentenceTransformer, CrossEncoder
+from sentence_transformers import CrossEncoder
+from embedder import get_dense_embedder
 from fastembed import SparseTextEmbedding
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
@@ -41,9 +43,12 @@ load_dotenv()
 # 1. Initialize Models & Clients
 # -----------------------------
 print("Loading retrieval models...")
-dense_model = SentenceTransformer("BAAI/bge-m3")
+# bge-m3 on the NPU / integrated GPU via OpenVINO (EMBED_DEVICE in .env),
+# shared with store_qdrant.py. Falls back to PyTorch CPU. See embedder.py.
+dense_model = get_dense_embedder()
 sparse_model = SparseTextEmbedding(model_name="Qdrant/bm25")
-cross_encoder = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+CROSS_ENCODER_ID = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+cross_encoder = CrossEncoder(CROSS_ENCODER_ID)
 
 # bge-m3 is symmetric: no instruction prefix needed for queries.
 BGE_QUERY_PREFIX = ""
@@ -53,6 +58,8 @@ RRF_CANDIDATE_POOL = 25
 
 # Safety cap for the filter-only fetch path.
 FILTERED_FETCH_CAP = 100
+
+FILTER_MODEL = "openai/gpt-oss-120b"
 
 client = QdrantClient(host="localhost", port=6333)
 groq_client = Groq()
@@ -82,7 +89,6 @@ class ExtractedMetadata(BaseModel):
 # -----------------------------
 # 3. Dynamic Metadata Extractor
 # -----------------------------
-@traceable(run_type="chain", name="extract_metadata_filters")
 def extract_metadata_filters(query: str) -> ExtractedMetadata:
     """Uses Groq LLM to parse intent and extract metadata criteria as JSON."""
     prompt = f"""You are a query parser for a database. Analyze the query and extract metadata filters.
@@ -102,18 +108,28 @@ Return ONLY a JSON object matching this schema:
 
 Query: "{query}" """
 
-    response = groq_client.chat.completions.create(
-        model="openai/gpt-oss-120b",
-        messages=[{"role": "user", "content": prompt}],
-        response_format={"type": "json_object"},
-        temperature=0.0
-    )
+    messages = [{"role": "user", "content": prompt}]
+    with span("extract_metadata_filters", run_type="llm", inputs={"messages": messages},
+              metadata={"ls_provider": "groq", "ls_model_name": FILTER_MODEL}) as sp:
+        response = groq_client.chat.completions.create(
+            model=FILTER_MODEL,
+            messages=messages,
+            response_format={"type": "json_object"},
+            temperature=0.0
+        )
 
-    raw_json = response.choices[0].message.content
-    return ExtractedMetadata.model_validate_json(raw_json)
+        raw_json = response.choices[0].message.content
+        extracted = ExtractedMetadata.model_validate_json(raw_json)
+        usage = response.usage
+        sp.set(
+            choices=[{"message": {"role": "assistant", "content": raw_json}}],
+            filters=extracted.model_dump(exclude_none=True),
+            usage_metadata={"input_tokens": usage.prompt_tokens, "output_tokens": usage.completion_tokens,
+                            "total_tokens": usage.total_tokens} if usage else None,
+        )
+        return extracted
 
 
-@traceable(run_type="chain", name="build_qdrant_filter")
 def build_qdrant_filter(extracted: ExtractedMetadata) -> Filter:
     """Translates extracted metadata into a Qdrant Filter object."""
     must_conditions = []
@@ -150,30 +166,31 @@ def build_qdrant_filter(extracted: ExtractedMetadata) -> Filter:
 # -----------------------------
 # 3b. Filter-Only Fetch (for explicit page/filename scope)
 # -----------------------------
-@traceable(run_type="chain", name="fetch_all_filtered_chunks")
 def fetch_all_filtered_chunks(collection_name: str, qdrant_filter: Filter, cap: int = FILTERED_FETCH_CAP):
     """Fetches ALL chunks matching an explicit filter via Qdrant's scroll API."""
-    points, _next_offset = client.scroll(
-        collection_name=collection_name,
-        scroll_filter=qdrant_filter,
-        limit=cap + 1,
-        with_payload=True,
-        with_vectors=False,
-    )
-
-    if len(points) > cap:
-        raise ScopeTooBroadError(
-            f"This filter matches more than {cap} chunks — that's too broad "
-            f"to answer accurately in one go. Try narrowing to fewer pages "
-            f"or a more specific question."
+    with span("filtered_fetch", run_type="retriever",
+              inputs={"collection": collection_name, "filter": qdrant_filter.model_dump(exclude_none=True), "cap": cap}) as sp:
+        points, _next_offset = client.scroll(
+            collection_name=collection_name,
+            scroll_filter=qdrant_filter,
+            limit=cap + 1,
+            with_payload=True,
+            with_vectors=False,
         )
 
-    return points
+        if len(points) > cap:
+            raise ScopeTooBroadError(
+                f"This filter matches more than {cap} chunks — that's too broad "
+                f"to answer accurately in one go. Try narrowing to fewer pages "
+                f"or a more specific question."
+            )
+
+        sp.set(documents=points_to_documents(points, score_name="score"), matched=len(points))
+        return points
 
 # -----------------------------
 # 4. Search Execution Engine (fused hybrid search)
 # -----------------------------
-@traceable(run_type="retriever", name="search_hybrid")
 def search_hybrid(query: str, collection_name: str, candidate_pool: int = RRF_CANDIDATE_POOL, prefetch_limit: int = 40, debug_top_k: int = 5):
     """Runs retrieval for a query, choosing one of two strategies:
 
@@ -216,9 +233,13 @@ def search_hybrid(query: str, collection_name: str, candidate_pool: int = RRF_CA
         all_filtered = fetch_all_filtered_chunks(collection_name, qdrant_filter)
         return all_filtered, [], [], True
 
-    # ---- BRANCH: no explicit scope -> semantic dense+sparse+RRF search ----
+    # ---- BRANCH: no explicit scope -> semantic + lexical search, fused with RRF ----
+    filter_dump = qdrant_filter.model_dump(exclude_none=True)
+
     # C. Embed query text into dense and sparse spaces
-    with trace(name="query_embedding", run_type="chain"):
+    with span("query_embedding", run_type="embedding",
+              inputs={"query": query, "dense_model": "BAAI/bge-m3", "dense_device": dense_model.label,
+                      "sparse_model": "Qdrant/bm25"}) as sp:
         dense_vec = dense_model.encode(
             BGE_QUERY_PREFIX + query,
             normalize_embeddings=True,
@@ -228,68 +249,109 @@ def search_hybrid(query: str, collection_name: str, candidate_pool: int = RRF_CA
             indices=sparse_vec.indices.tolist(),
             values=sparse_vec.values.tolist(),
         )
+        sp.set(dense_dimensions=len(dense_vec), dense_head=[round(x, 4) for x in dense_vec[:8]],
+               sparse_terms=len(sparse_query.indices))
 
-    # D. Fused hybrid search via RRF
-    with trace(name="rrf_fusion_search", run_type="chain"):
-        fused_results = client.query_points(
-            collection_name=collection_name,
-            prefetch=[
-                Prefetch(
-                    query=dense_vec,
-                    using="dense",
-                    filter=qdrant_filter,
-                    limit=prefetch_limit,
-                ),
-                Prefetch(
-                    query=sparse_query,
-                    using="sparse",
-                    filter=qdrant_filter,
-                    limit=prefetch_limit,
-                ),
-            ],
-            query=FusionQuery(fusion=Fusion.RRF),
-            limit=candidate_pool,
-            with_payload=True,
-        ).points
-
-    # E. Standalone searches for debug visibility
-    with trace(name="debug_individual_searches", run_type="chain"):
-        dense_only_results = client.query_points(
+    # D. Semantic search (dense bge-m3, cosine similarity)
+    with span("semantic_search (dense bge-m3)", run_type="retriever",
+              inputs={"query": query, "collection": collection_name, "limit": prefetch_limit,
+                      "filter": filter_dump}) as sp:
+        dense_results = client.query_points(
             collection_name=collection_name,
             query=dense_vec,
             using="dense",
             query_filter=qdrant_filter,
             with_payload=True,
-            limit=debug_top_k,
+            limit=prefetch_limit,
         ).points
+        sp.set(hits=len(dense_results), documents=points_to_documents(dense_results, "cosine_score"))
 
-        sparse_only_results = client.query_points(
+    # E. Lexical search (sparse BM25 keyword match)
+    with span("lexical_search (sparse BM25)", run_type="retriever",
+              inputs={"query": query, "collection": collection_name, "limit": prefetch_limit,
+                      "filter": filter_dump}) as sp:
+        sparse_results = client.query_points(
             collection_name=collection_name,
             query=sparse_query,
             using="sparse",
             query_filter=qdrant_filter,
             with_payload=True,
-            limit=debug_top_k,
+            limit=prefetch_limit,
         ).points
+        sp.set(hits=len(sparse_results), documents=points_to_documents(sparse_results, "bm25_score"))
 
-    return fused_results, dense_only_results, sparse_only_results, False
+    # F. Fuse both result lists with Reciprocal Rank Fusion (server-side, Qdrant)
+    with span("rrf_fusion", run_type="retriever",
+              inputs={"semantic_hits": len(dense_results), "lexical_hits": len(sparse_results),
+                      "candidate_pool": candidate_pool}) as sp:
+        fused_results = client.query_points(
+            collection_name=collection_name,
+            prefetch=[
+                Prefetch(query=dense_vec, using="dense", filter=qdrant_filter, limit=prefetch_limit),
+                Prefetch(query=sparse_query, using="sparse", filter=qdrant_filter, limit=prefetch_limit),
+            ],
+            query=FusionQuery(fusion=Fusion.RRF),
+            limit=candidate_pool,
+            with_payload=True,
+        ).points
+        dense_rank = {p.id: i + 1 for i, p in enumerate(dense_results)}
+        sparse_rank = {p.id: i + 1 for i, p in enumerate(sparse_results)}
+        sp.set(
+            candidates=len(fused_results),
+            found_by_both=sum(1 for p in fused_results if p.id in dense_rank and p.id in sparse_rank),
+            documents=points_to_documents(fused_results, "rrf_score", extra={
+                "semantic_rank": [dense_rank.get(p.id) for p in fused_results],
+                "lexical_rank": [sparse_rank.get(p.id) for p in fused_results],
+            }),
+        )
+
+    return fused_results, dense_results[:debug_top_k], sparse_results[:debug_top_k], False
 
 
 # -----------------------------
 # 4b. Cross-Encoder Reranking Stage
 # -----------------------------
-@traceable(run_type="chain", name="rerank_with_cross_encoder")
 def rerank_with_cross_encoder(query: str, candidates, top_k: Optional[int] = 5):
     """Re-scores candidates with a cross-encoder for true relevance ordering."""
     if not candidates:
         return []
 
-    pairs = [(query, point.payload["text"]) for point in candidates]
-    scores = cross_encoder.predict(pairs)
+    with span("rerank (cross-encoder)", run_type="retriever",
+              inputs={"query": query, "model": CROSS_ENCODER_ID, "candidates": len(candidates), "top_k": top_k}) as sp:
+        pairs = [(query, point.payload["text"]) for point in candidates]
+        scores = cross_encoder.predict(pairs)
 
-    scored = list(zip(candidates, (float(s) for s in scores)))
-    scored.sort(key=lambda pair: pair[1], reverse=True)
-    return scored if top_k is None else scored[:top_k]
+        before = {p.id: i + 1 for i, p in enumerate(candidates)}
+        scored = list(zip(candidates, (float(s) for s in scores)))
+        scored.sort(key=lambda pair: pair[1], reverse=True)
+        result = scored if top_k is None else scored[:top_k]
+        sp.set(kept=len(result), documents=points_to_documents(
+            [p for p, _ in result], "cross_encoder_score", scores=[sc for _, sc in result],
+            extra={"rank_before_rerank": [before[p.id] for p, _ in result]}))
+        return result
+
+
+def search_documents(query: str, collection_name: str, top_k: int = 5,
+                     candidate_pool: int = RRF_CANDIDATE_POOL, debug_top_k: int = 5):
+    """Full retrieval for one query: filters -> semantic + lexical -> RRF ->
+    cross-encoder rerank. Traced as 'search (total)' with each step inside.
+
+    Returns (reranked [(point, score)], dense_top, sparse_top, is_filtered).
+    """
+    with span("search (total)", run_type="retriever",
+              inputs={"query": query, "collection": collection_name, "top_k": top_k}) as sp:
+        candidates, dense_top, sparse_top, is_filtered = search_hybrid(
+            query=query, collection_name=collection_name,
+            candidate_pool=candidate_pool, debug_top_k=debug_top_k,
+        )
+        final = rerank_with_cross_encoder(query=query, candidates=candidates,
+                                          top_k=None if is_filtered else top_k)
+        sp.set(strategy="explicit page/filename scope: all matching chunks" if is_filtered
+               else "semantic + lexical -> RRF -> cross-encoder",
+               candidates=len(candidates), returned=len(final),
+               documents=points_to_documents([p for p, _ in final], "cross_encoder_score",
+                                             scores=[sc for _, sc in final]))
+        return final, dense_top, sparse_top, is_filtered
 
 
 def print_retrieval_breakdown(dense_points, sparse_points):
@@ -366,22 +428,17 @@ if __name__ == "__main__":
     user_query = input("Enter search query: ")
 
     try:
-        candidates, dense_only, sparse_only, is_filtered = search_hybrid(
+        final_results, dense_only, sparse_only, is_filtered = search_documents(
             query=user_query,
             collection_name=target_collection,
-            candidate_pool=RRF_CANDIDATE_POOL,
-            debug_top_k=5,
+            top_k=5,
         )
     except ScopeTooBroadError as e:
         print(f"\n[ERROR] {e}")
         sys.exit(1)
+    finally:
+        flush()
 
     print_retrieval_breakdown(dense_only, sparse_only)
-
-    final_results = rerank_with_cross_encoder(
-        query=user_query,
-        candidates=candidates,
-        top_k=None if is_filtered else 5,
-    )
 
     print_search_results(final_results, is_filtered=is_filtered)

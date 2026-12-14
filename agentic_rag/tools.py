@@ -9,6 +9,7 @@ Defines tools available to the LangChain Agent:
 """
 
 import sys
+import contextvars
 import numexpr
 from pathlib import Path
 from typing import Optional
@@ -21,12 +22,19 @@ if str(PARSING_MAIN_DIR) not in sys.path:
     sys.path.insert(0, str(PARSING_MAIN_DIR))
 
 # Import retrieval engine & collection config
-from query import search_hybrid, rerank_with_cross_encoder, ScopeTooBroadError  # type: ignore
+from query import search_documents, ScopeTooBroadError  # type: ignore
 from agentic_rag.config import list_qdrant_collections
 
 
 # Active target collection state (can be set by Streamlit UI or agent wrapper)
 ACTIVE_COLLECTION: Optional[str] = None
+
+# Per-request override: the executor sets this to the current chat's collection
+# for the duration of one agent run, so concurrent chats/browser tabs don't
+# overwrite each other's choice through the process-wide global above.
+CURRENT_COLLECTION: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "CURRENT_COLLECTION", default=None
+)
 
 def set_active_collection(collection_name: str):
     """Sets the global active Qdrant collection for document search queries."""
@@ -36,8 +44,11 @@ def set_active_collection(collection_name: str):
 
 
 def get_active_collection() -> Optional[str]:
-    """Gets the currently selected Qdrant collection, or auto-detects if 1 exists."""
+    """Gets the current chat's collection, else the global one, else auto-detects."""
     global ACTIVE_COLLECTION
+    scoped = CURRENT_COLLECTION.get()
+    if scoped:
+        return scoped
     if ACTIVE_COLLECTION:
         return ACTIVE_COLLECTION
     
@@ -46,6 +57,28 @@ def get_active_collection() -> Optional[str]:
         ACTIVE_COLLECTION = collections[0]
         return ACTIVE_COLLECTION
     return None
+
+
+# Size of what one search returns to the agent. Every search result stays in the
+# agent's prompt for the rest of the turn, and Groq's free tier rejects any
+# request over 8,000 tokens, so results are kept to ~1,200 tokens:
+# top 4 reranked chunks, each cut to ~1,200 characters.
+SEARCH_TOP_K = 4
+MAX_CHUNK_CHARS = 1200
+
+
+def trim_chunk_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> str:
+    """Shortens a chunk at a sentence/word boundary, marking that it was cut."""
+    text = (text or "").strip()
+    if len(text) <= max_chars:
+        return text
+    cut = text[:max_chars]
+    sentence_end = max(cut.rfind(". "), cut.rfind(".\n"))
+    if sentence_end > max_chars * 0.6:
+        cut = cut[:sentence_end + 1]
+    else:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut + " […]"
 
 
 class DocumentSearchInput(BaseModel):
@@ -72,31 +105,17 @@ def search_knowledge_base(query: str, collection_name: Optional[str] = None) -> 
         return "ERROR: No PDF collection is selected or available in Qdrant. Please upload a PDF first."
 
     try:
-        # Step 1: Recall-focused Hybrid Search
-        candidates, _, _, is_filtered = search_hybrid(
-            query=query,
-            collection_name=target_col,
-            candidate_pool=25,
-            debug_top_k=5
-        )
-
-        if not candidates:
-            return f"No relevant content found in collection '{target_col}' for query: '{query}'."
-
-        # Step 2: Precision-focused Cross-Encoder Reranking
-        scored_points = rerank_with_cross_encoder(
-            query=query,
-            candidates=candidates,
-            top_k=None if is_filtered else 5
-        )
+        # Filters -> semantic + lexical search -> RRF fusion -> cross-encoder rerank
+        # (traced in LangSmith as "search (total)" under this tool's run)
+        scored_points, _, _, _ = search_documents(query=query, collection_name=target_col, top_k=SEARCH_TOP_K)
 
         if not scored_points:
-            return f"No matching chunks passed relevance threshold for query: '{query}'."
+            return f"No relevant content found in collection '{target_col}' for query: '{query}'."
 
         # Step 3: Format Context Output with Metadata & Page Citations
         context_blocks = [f"[Active Qdrant Collection Searched: '{target_col}']"]
-        for idx, (point, rerank_score) in enumerate(scored_points, start=1):
-            text = point.payload.get("text", "").strip()
+        for idx, (point, rerank_score) in enumerate(scored_points[:SEARCH_TOP_K], start=1):
+            text = trim_chunk_text(point.payload.get("text", ""))
             pages = point.payload.get("pages", [])
             filename = point.payload.get("filename", "document.pdf")
             headings = point.payload.get("headings", [])

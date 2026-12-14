@@ -7,6 +7,9 @@ pypdf
 # Chunking / embeddings
 transformers
 sentence-transformers
+# bge-m3 on the Intel NPU / iGPU (embedder.py). Install openvino on its own:
+# sentence-transformers[openvino] pulls optimum-intel, which downgrades transformers.
+openvino>=2026.5
 fastembed
 
 # Vector store

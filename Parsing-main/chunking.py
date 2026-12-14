@@ -1,12 +1,12 @@
 """
 STEP 2: CHUNKING
 -----------------
-Takes the parsed docling document (output/parsed/sample_doc.pkl, produced
+Takes the parsed docling document (<doc folder>/parsed/sample_doc.pkl, produced
 by parse.py) and splits it into small, meaningful chunks using docling's
 HybridChunker.
 
-Input  : output/parsed/sample_doc.pkl   (docling Document object)
-Output : output/chunks/chunked_data.pkl (a dict with "documents" and "metadatas" lists)
+Input  : output/documents/<pdf>_<hash>/parsed/sample_doc.pkl   (docling Document object)
+Output : output/documents/<pdf>_<hash>/chunks/chunked_data.pkl (dict with "documents" and "metadatas")
 
 The tokenizer used to size chunks matches the tokenizer of the model
 actually used to embed chunks in store_qdrant.py / query.py (bge-m3),
@@ -21,7 +21,9 @@ import pickle
 from pathlib import Path
 
 from dotenv import load_dotenv
-from langsmith import traceable, trace
+from collections import Counter
+
+from tracing import span, preview
 
 from docling_core.transforms.chunker.tokenizer.huggingface import HuggingFaceTokenizer
 from docling.chunking import HybridChunker
@@ -35,21 +37,30 @@ load_dotenv()
 # -----------------------------
 # Paths
 # -----------------------------
-INPUT_PKL = Path("output/parsed/sample_doc.pkl")
-OUTPUT_DIR = Path("output/chunks")
-OUTPUT_PKL = OUTPUT_DIR / "chunked_data.pkl"
+# Per-PDF folders: output/documents/<pdf>_<hash>/{parsed,chunks}/ (see parse.py).
+# pipeline.py / the app pass explicit paths; when run standalone, the most
+# recently parsed PDF's folder is used.
+DOCUMENTS_DIR = Path(__file__).resolve().parent.parent / "output" / "documents"
+
+
+def latest_document_dir() -> Path:
+    candidates = sorted(DOCUMENTS_DIR.glob("*/parsed/sample_doc.pkl"),
+                        key=lambda p: p.stat().st_mtime, reverse=True)
+    if not candidates:
+        raise FileNotFoundError(f"No parsed documents in '{DOCUMENTS_DIR}'. Run parse.py first.")
+    return candidates[0].parent.parent
 
 # IMPORTANT: this must be the SAME model used for embedding in store_qdrant.py
 # and query.py, so chunk sizes line up with what the embedding model expects.
 EMBED_MODEL_ID = "BAAI/bge-m3"
+MAX_TOKENS = 512
 
 
-@traceable(run_type="chain", name="build_chunker")
 def build_chunker() -> HybridChunker:
     """Sets up the HybridChunker with the embedding model's own tokenizer."""
     tokenizer = HuggingFaceTokenizer(
         tokenizer=AutoTokenizer.from_pretrained(EMBED_MODEL_ID),
-        max_tokens=512,
+        max_tokens=MAX_TOKENS,
     )
 
     return HybridChunker(
@@ -77,8 +88,7 @@ def slim_metadata(chunk):
     }
 
 
-@traceable(run_type="chain", name="run_chunking")
-def run_chunking(input_pkl: Path = INPUT_PKL, output_pkl: Path = OUTPUT_PKL):
+def run_chunking(input_pkl: Path = None, output_pkl: Path = None):
     """Runs chunking on a parsed docling Document and saves the result.
 
     Parameters
@@ -92,8 +102,11 @@ def run_chunking(input_pkl: Path = INPUT_PKL, output_pkl: Path = OUTPUT_PKL):
     -------
     dict with "documents" (list[str]) and "metadatas" (list[dict]).
     """
+    if input_pkl is None:
+        input_pkl = latest_document_dir() / "parsed" / "sample_doc.pkl"
     input_pkl = Path(input_pkl)
-    output_pkl = Path(output_pkl)
+    # Default: the same PDF's folder, <doc>/chunks/chunked_data.pkl
+    output_pkl = Path(output_pkl) if output_pkl else input_pkl.parent.parent / "chunks" / "chunked_data.pkl"
     output_pkl.parent.mkdir(parents=True, exist_ok=True)
 
     if not input_pkl.exists():
@@ -101,13 +114,15 @@ def run_chunking(input_pkl: Path = INPUT_PKL, output_pkl: Path = OUTPUT_PKL):
             f"'{input_pkl}' not found. Run parse.py first (or pass its output path here)."
         )
 
-    with trace(name="load_document", run_type="chain"):
+    with span("chunking", inputs={
+        "input": str(input_pkl), "chunker": "docling HybridChunker",
+        "tokenizer": EMBED_MODEL_ID, "max_tokens": MAX_TOKENS,
+        "merge_peers": True, "merge_list_items": True,
+    }) as sp:
         with open(input_pkl, "rb") as f:
             docs = pickle.load(f)
 
-    chunker = build_chunker()
-
-    with trace(name="chunking", run_type="chain"):
+        chunker = build_chunker()
         chunks = list(chunker.chunk(dl_doc=docs))
         print(f"Total chunks created: {len(chunks)}")
 
@@ -118,14 +133,33 @@ def run_chunking(input_pkl: Path = INPUT_PKL, output_pkl: Path = OUTPUT_PKL):
             documents.append(chunker.contextualize(chunk=chunk))
             metadatas.append(slim_metadata(chunk))
 
-    data = {
-        "documents": documents,
-        "metadatas": metadatas,
-    }
+        data = {
+            "documents": documents,
+            "metadatas": metadatas,
+        }
 
-    with trace(name="save_chunks", run_type="chain"):
         with open(output_pkl, "wb") as f:
             pickle.dump(data, f)
+
+        # What the chunker produced, for the trace
+        token_counts = [chunker.tokenizer.count_tokens(text) for text in documents]
+        label_counts = Counter(label for m in metadatas for label in m["labels"])
+        sp.set(
+            chunks=len(documents),
+            output=str(output_pkl),
+            tokens_per_chunk={
+                "min": min(token_counts, default=0),
+                "avg": round(sum(token_counts) / max(len(token_counts), 1), 1),
+                "max": max(token_counts, default=0),
+                "over_limit": sum(1 for t in token_counts if t > MAX_TOKENS),
+            },
+            chunks_containing_label=dict(label_counts.most_common()),
+            sample_chunks=[
+                {"chunk": i, "pages": metadatas[i]["pages"], "headings": metadatas[i]["headings"],
+                 "tokens": token_counts[i], "text": preview(documents[i], 500)}
+                for i in range(min(3, len(documents)))
+            ],
+        )
 
     print(f"Saved '{output_pkl}' with {len(documents)} chunks.")
     return data
