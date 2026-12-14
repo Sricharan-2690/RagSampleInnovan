@@ -6,6 +6,7 @@ Runs the LangChain Agent, manages chat history, extracts intermediate steps
 """
 
 import contextvars
+import re
 from typing import Dict, Any, List, Optional, Tuple
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 try:
@@ -95,7 +96,7 @@ class RAGAgentRunner:
                 CURRENT_COLLECTION.reset(token)
             _STEP_BUDGET.reset(budget_token)
 
-        output_text = response.get("output", "")
+        output_text = strip_stray_citations(response.get("output", ""))
         steps = response.get("intermediate_steps", [])
 
         # Collect tool names invoked during execution
@@ -118,6 +119,19 @@ class RAGAgentRunner:
             "tool_trace": tool_trace,
             "tools_used": tools_used
         }
+
+
+# -----------------------------
+# Answer clean-up
+# -----------------------------
+# gpt-oss was trained with a browsing tool that cites as 【1†L1-L9】. It keeps
+# writing these markers even though they point to nothing here; our own
+# citations are "(Page X)", which this leaves untouched.
+_STRAY_CITATION = re.compile(r"[ \t]*【[^】\n]*】")
+
+
+def strip_stray_citations(text: str) -> str:
+    return _STRAY_CITATION.sub("", text) if isinstance(text, str) else text
 
 
 # -----------------------------
