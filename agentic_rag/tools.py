@@ -61,10 +61,14 @@ def get_active_collection() -> Optional[str]:
 
 # Size of what one search returns to the agent. Every search result stays in the
 # agent's prompt for the rest of the turn, and Groq's free tier rejects any
-# request over 8,000 tokens, so results are kept to ~1,200 tokens:
-# top 4 reranked chunks, each cut to ~1,200 characters.
+# request over 8,000 tokens, so one search returns at most ~2,300 tokens:
+# the top 4 reranked chunks. Chunks are at most 512 bge-m3 tokens, which is
+# up to ~2,450 characters of English text, so 2,500 characters passes a full
+# chunk through uncut; the cap only guards against unusually long chunks from
+# older collections. A second search in the same turn is fitted by
+# executor.trim_steps_to_budget.
 SEARCH_TOP_K = 4
-MAX_CHUNK_CHARS = 1200
+MAX_CHUNK_CHARS = 2500
 
 
 def trim_chunk_text(text: str, max_chars: int = MAX_CHUNK_CHARS) -> str:
