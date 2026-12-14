@@ -17,8 +17,7 @@ query.py's functions are imported, not duplicated.)
 """
 
 from query import (
-    search_hybrid,
-    rerank_with_cross_encoder,
+    search_documents,
     get_user_selected_collection,
     groq_client,
     RRF_CANDIDATE_POOL,
@@ -26,7 +25,7 @@ from query import (
 )
 import re
 from dotenv import load_dotenv
-from langsmith import traceable, trace
+from tracing import span, flush
 
 load_dotenv()
 
@@ -41,7 +40,6 @@ CASUAL_PATTERN = re.compile(
 )
 
 
-@traceable(run_type="chain", name="is_casual_message")
 def is_casual_message(query: str) -> bool:
     """Cheap, local check — no API call — for greeting/small-talk style messages."""
     return bool(CASUAL_PATTERN.match(query.strip()))
@@ -88,7 +86,6 @@ GENERATION_MODEL = "openai/gpt-oss-120b"
 # -----------------------------
 # 2. Build the context block from retrieved chunks
 # -----------------------------
-@traceable(run_type="chain", name="build_context")
 def build_context(scored_points) -> str:
     """Formats the top reranked chunks into a single context string for the LLM."""
     blocks = []
@@ -103,51 +100,58 @@ def build_context(scored_points) -> str:
 # -----------------------------
 # 3. Generate the final answer with Groq
 # -----------------------------
-@traceable(run_type="llm", name="generate_answer")
 def generate_answer(query: str, context: str) -> str:
     """Sends the retrieved context + user question to Groq and returns the answer."""
-    response = groq_client.chat.completions.create(
-        model=GENERATION_MODEL,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {query}"},
-        ],
-        temperature=0.2,
-        max_tokens=1024,
-    )
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {query}"},
+    ]
+    with span("generate_answer", run_type="llm", inputs={"messages": messages},
+              metadata={"ls_provider": "groq", "ls_model_name": GENERATION_MODEL}) as sp:
+        response = groq_client.chat.completions.create(
+            model=GENERATION_MODEL,
+            messages=messages,
+            temperature=0.2,
+            max_tokens=1024,
+        )
 
-    choice = response.choices[0]
-    if choice.finish_reason == "length":
-        print("[WARNING] Response was cut off (finish_reason='length'). "
-              "Consider raising max_tokens further if this keeps happening.")
-
-    return choice.message.content
+        choice = response.choices[0]
+        if choice.finish_reason == "length":
+            print("[WARNING] Response was cut off (finish_reason='length'). "
+                  "Consider raising max_tokens further if this keeps happening.")
+        u = response.usage
+        sp.set(choices=[{"message": {"role": "assistant", "content": choice.message.content}}],
+               finish_reason=choice.finish_reason,
+               usage_metadata={"input_tokens": u.prompt_tokens, "output_tokens": u.completion_tokens,
+                               "total_tokens": u.total_tokens} if u else None)
+        return choice.message.content
 
 
 # -----------------------------
 # 4. Full pipeline: retrieve -> rerank -> generate
 # -----------------------------
-@traceable(run_type="chain", name="rag_pipeline")
 def answer_question(query: str, collection_name: str, top_k: int = 5) -> dict:
-    """Runs the full RAG pipeline for one question."""
+    """Runs the full RAG pipeline for one question (traced as 'rag_query')."""
+    with span("rag_query", inputs={"query": query, "collection": collection_name}) as sp:
+        result = _answer_question(query, collection_name, top_k)
+        sp.set(answer=result["answer"], sources=result["sources"])
+    flush()
+    return result
+
+
+def _answer_question(query: str, collection_name: str, top_k: int = 5) -> dict:
     if is_casual_message(query):
         answer = generate_answer(query, context="")
         return {"answer": answer, "sources": []}
 
     try:
-        candidates, _dense_only, _sparse_only, is_filtered = search_hybrid(
+        final_results, _dense_only, _sparse_only, _is_filtered = search_documents(
             query=query,
             collection_name=collection_name,
-            candidate_pool=RRF_CANDIDATE_POOL,
+            top_k=top_k,
         )
     except ScopeTooBroadError as e:
         return {"answer": str(e), "sources": []}
-
-    final_results = rerank_with_cross_encoder(
-        query=query,
-        candidates=candidates,
-        top_k=None if is_filtered else top_k,
-    )
 
     if not final_results:
         return {

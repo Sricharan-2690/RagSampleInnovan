@@ -25,6 +25,9 @@ input/*.pdf
 *.json
 *.md.tmp
 
+# Converted bge-m3 (OpenVINO, ~1.1 GB) and the NPU/GPU compile cache (see Parsing-main/embedder.py)
+models/
+
 # IDE & OS Files
 .vscode/
 .idea/

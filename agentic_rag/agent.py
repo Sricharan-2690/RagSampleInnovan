@@ -24,6 +24,16 @@ You have access to the following tools:
 INSTRUCTIONS & GUARDRAILS:
 - Always decide whether to use a tool before answering.
 - For questions about documents, company policies, reports, facts, or tables: FIRST call `search_knowledge_base`.
+- Search efficiently (each search adds a lot of text, and the total is limited):
+  * Write ONE specific, descriptive query that combines the key terms, e.g. for
+    "who are the main leads?" search "main characters protagonists of the story",
+    not just "lead".
+  * Usually 1 search is enough. Do at most 2-3 searches per question, and only if
+    the first results clearly lack something specific (e.g. a name you now know).
+  * Never repeat a search that is similar to one you already made.
+  * After searching, answer from what you found, even if it is partial; say what
+    the retrieved pages do and don't cover.
+  * If a tool result says the token budget is nearly used up, answer immediately.
 - If the question involves calculations, call `calculator_tool`.
 - When answering from document context:
   * Ground your answer STRICTLY on the retrieved context.
@@ -76,6 +86,9 @@ def create_rag_agent(tools: List = None):
     except (ImportError, AttributeError):
         from langchain_classic.agents import create_tool_calling_agent
 
-    agent = create_tool_calling_agent(llm, tools, prompt)
+    # Named so each LLM reasoning step reads clearly in LangSmith traces.
+    agent = create_tool_calling_agent(llm, tools, prompt).with_config(
+        run_name="agent_step (LLM decides: call a tool or answer)"
+    )
     
     return agent, tools
